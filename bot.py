@@ -1,19 +1,19 @@
 import asyncio
 import os
-from datetime import datetime, timedelta
-from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import (
+    Update, ReplyKeyboardMarkup, InlineKeyboardMarkup,
+    InlineKeyboardButton, InputMediaPhoto, InputMediaVideo
+)
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
     ContextTypes, filters, CallbackQueryHandler
 )
 from telegram.request import HTTPXRequest
-
-# ---------------- LOAD ENV ----------------
 from dotenv import load_dotenv
 
-load_dotenv()  # Loads .env file if it exists (for local testing)
-TOKEN = os.getenv("BOT_TOKEN")  # Railway or .env must provide this
-
+# ---------------- LOAD ENV ----------------
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise ValueError("BOT_TOKEN not found in environment variables. Set it in .env or Railway secrets.")
 
@@ -36,8 +36,18 @@ categories = {
 
 # ---------------- GLOBALS ----------------
 pending_posts = {}
-active_posts = {}
 user_state = {}
+
+# ---------------- PROMOTION ----------------
+async def promotion_loop(app):
+    while True:
+        try:
+            buttons = [[InlineKeyboardButton(k, url=f"https://t.me/{v.replace('@','')}")] for k, v in categories.items()]
+            text = "📢 እንኳን ወደ ETHIO MEGENAGNA MARKETPLACE በደህና መጡ!\n\nምርቶች እና አገልግሎቶች ከሚከተሉት ምድቦች ይገኙ ይቻላል፡፡"
+            await app.bot.send_message(MAIN_GROUP, text, reply_markup=InlineKeyboardMarkup(buttons))
+        except Exception as e:
+            print(f"Promotion error: {e}")
+        await asyncio.sleep(10800)
 
 # ---------------- JOIN CHECK ----------------
 async def is_user_joined(user_id, context):
@@ -82,18 +92,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = user.id
     text = update.message.text
 
-    joined = await is_user_joined(user_id, context)
-    if not joined:
+    if not await is_user_joined(user_id, context):
         await send_force_join(update, context)
         return
 
-    # --- Suggestion ---
+    state = user_state.get(user_id) or {}  # SAFE FIX
+
     if text == "💬 Suggestion / Comment":
         user_state[user_id] = "suggestion"
         await update.message.reply_text("✍️ Send your suggestion")
         return
 
-    if user_state.get(user_id) == "suggestion":
+    if state == "suggestion":
         for admin in ADMIN_IDS:
             await context.bot.send_message(admin,f"💬 Suggestion from @{user.username}\n\n{text}")
         await update.message.reply_text("✅ Sent to admins")
@@ -101,18 +111,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start(update, context)
         return
 
-    # --- Sell item ---
     if text == "📢 ያሎትን እቃ ለመሸጥ":
         keyboard = [[c] for c in categories]
         await update.message.reply_text(
             "📂 Select category",
             reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
         )
-        user_state[user_id] = "choose_category"
+        user_state[user_id] = {"state":"choose_category"}
         return
 
-    # --- Browse category ---
-    if text in categories and user_state.get(user_id) != "choose_category":
+    if text in categories and state.get("state") != "choose_category":
         channel = categories[text]
         button = InlineKeyboardMarkup(
             [[InlineKeyboardButton("📂 Open Channel", url=f"https://t.me/{channel.replace('@','')}")]]
@@ -120,127 +128,160 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Browse items here:", reply_markup=button)
         return
 
-    # --- Choose category ---
-    if user_state.get(user_id) == "choose_category":
-        user_state[user_id] = {"state":"waiting_photo", "category":text}
-        await update.message.reply_text("📸 Send item PHOTO")
+    # ---------- SELL FLOW ----------
+    if state.get("state") == "choose_category":
+        user_state[user_id] = {"state":"waiting_media","category":text,"photos":[],"video":None}
+        done_button = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Done", callback_data="done_media")]])
+        await update.message.reply_text(
+            "📸 Send up to 5 PHOTOS and optionally 1 🎥 VIDEO (less than 1 min). Click 'Done' when finished.",
+            reply_markup=done_button
+        )
         return
 
-    state = user_state.get(user_id)
-    if isinstance(state, dict) and state["state"] == "waiting_photo":
-        if not update.message.photo:
-            await update.message.reply_text("❌ Send a PHOTO")
+    if state.get("state") == "waiting_media":
+        if update.message.photo:
+            if len(state["photos"]) >= 5:
+                await update.message.reply_text("❌ Maximum 5 photos allowed")
+                return
+            state["photos"].append(update.message.photo[-1].file_id)
+            await update.message.reply_text(f"✅ Photo {len(state['photos'])} added")
             return
-        user_state[user_id]["photo"] = update.message.photo[-1].file_id
-        user_state[user_id]["state"] = "waiting_phone"
-        await update.message.reply_text("📞 Send phone number (10 digits)")
-        return
+        if update.message.video:
+            if state["video"]:
+                await update.message.reply_text("❌ Only 1 video allowed")
+                return
+            if update.message.video.duration > 60:
+                await update.message.reply_text("❌ Video must be less than 1 minute")
+                return
+            state["video"] = update.message.video.file_id
+            await update.message.reply_text("✅ Video added")
+            return
 
-    if isinstance(state, dict) and state["state"] == "waiting_phone":
+    if state.get("state") == "waiting_phone":
         phone = text.strip()
         if not phone.isdigit() or len(phone) != 10:
             await update.message.reply_text("❌ Phone must be 10 digits")
             return
+        user_state[user_id]["phone"] = phone
+        user_state[user_id]["state"] = "waiting_place_price"
+        await update.message.reply_text("📍 Enter place & price in Amharic, e.g., አዲስ አበባ - 2000 ብር")
+        return
+
+    if state.get("state") == "waiting_place_price":
+        place_price = text.strip()
+        if not place_price:
+            await update.message.reply_text("❌ Please enter place and price")
+            return
+        user_state[user_id]["place_price"] = place_price
+        user_state[user_id]["state"] = "ready_for_approval"
 
         post_id = len(pending_posts) + 1
-        pending_posts[post_id] = {
-            "user": user,
-            "photo": state["photo"],
-            "phone": phone,
-            "category": state["category"]
-        }
+        pending_posts[post_id] = {**state, "user": user}
 
+        # Send to admins
+        media_group = [InputMediaPhoto(p) for p in state["photos"]]
+        if state["video"]:
+            media_group.append(InputMediaVideo(state["video"]))
         buttons = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Approve",callback_data=f"approve_{post_id}"),
-            InlineKeyboardButton("❌ Reject",callback_data=f"reject_{post_id}")
+            InlineKeyboardButton("✅ Approve", callback_data=f"approve_{post_id}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{post_id}")
         ]])
-
         for admin in ADMIN_IDS:
-            await context.bot.send_photo(
-                admin,
-                state["photo"],
-                caption=f"Category: {state['category']}\nPhone: {phone}",
-                reply_markup=buttons
-            )
+            if media_group:
+                await context.bot.send_media_group(admin, media_group)
+                await context.bot.send_message(admin,
+                    f"📦 Category: {state['category']}\n📞 Phone: {state['phone']}\n📍 Place & Price: {state['place_price']}\n👤 Seller: @{user.username if user.username else 'N/A'}",
+                    reply_markup=buttons
+                )
 
-        await update.message.reply_text("✅ Sent to admins for approval")
+        await update.message.reply_text("✅ እናመሰግናለን! ልጥፎትዎ ለአስተዳዳሪዎች ተልኳል። /start ን እንደገና ጀምሩ")
         user_state[user_id] = None
-        await start(update, context)
 
 # ---------------- BUTTON CALLBACK ----------------
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data
     user_id = query.from_user.id
 
+    # ANSWER IMMEDIATELY TO PREVENT QUERY TOO OLD
+    try:
+        await query.answer()
+    except:
+        pass
+
     if data == "check_join":
-        joined = await is_user_joined(user_id, context)
-        if joined:
+        if await is_user_joined(user_id, context):
             await query.edit_message_text("✅ Thank you. Use /start")
         else:
             await query.answer("Join first", show_alert=True)
         return
 
+    if data == "done_media":
+        state = user_state.get(user_id)
+        if not state or state["state"] != "waiting_media":
+            return
+        if not state["photos"] and not state["video"]:
+            return
+        user_state[user_id]["state"] = "waiting_phone"
+        await query.edit_message_text("📞 Send your phone number (10 digits)")
+        return
+
     if user_id not in ADMIN_IDS:
         return
 
-    action, post_id = data.split("_")
-    post_id = int(post_id)
-    post = pending_posts.get(post_id)
-    if not post:
-        await query.answer("Already processed")
-        return
+    if "_" in data:
+        action, post_id = data.split("_")
+        post_id = int(post_id)
+        post = pending_posts.get(post_id)
+        if not post:
+            return
 
-    if action == "approve":
         user = post["user"]
-        photo = post["photo"]
+        photos = post["photos"]
+        video = post["video"]
         phone = post["phone"]
+        place_price = post["place_price"]
         category = post["category"]
         channel = categories[category]
-        username = user.username if user.username else None
 
-        caption = f"📦 Category: {category}\n📞 Phone: {phone}\n👤 Seller: @{username if username else 'N/A'}"
-        button_markup = InlineKeyboardMarkup([[InlineKeyboardButton(
-            "📞 Contact Seller", 
-            url=f"https://t.me/{username}" if username else "#"
-        )]])
+        if action == "approve":
+            caption = f"📦 Category: {category}\n📞 Phone: {phone}\n📍 Place & Price: {place_price}\n👤 Seller: @{user.username if user.username else 'N/A'}"
+            button_markup = InlineKeyboardMarkup([[InlineKeyboardButton("📞 Contact Seller", url=f"https://t.me/{user.username}" if user.username else "#")]])
+            media_group = [InputMediaPhoto(p) for p in photos]
+            if video:
+                media_group.append(InputMediaVideo(video))
 
-        # Post to category channel
-        await context.bot.send_photo(channel, photo, caption=caption, reply_markup=button_markup)
-        # Post to main group
-        sent = await context.bot.send_photo(MAIN_GROUP, photo, caption=caption, reply_markup=button_markup)
+            if media_group:
+                await context.bot.send_media_group(channel, media_group)
+                await context.bot.send_media_group(MAIN_GROUP, media_group)
+                await context.bot.send_message(channel, caption, reply_markup=button_markup)
+                await context.bot.send_message(MAIN_GROUP, caption, reply_markup=button_markup)
+
+        # Remove buttons after approve/reject
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except:
+            pass
         pending_posts.pop(post_id)
 
-    else:
-        pending_posts.pop(post_id)
-
-# ---------------- AUTO DELETE ----------------
-async def expire_posts_loop(app):
-    while True:
-        now = datetime.now()
-        for msg_id, data in list(active_posts.items()):
-            if now - data["time"] > timedelta(hours=24):
-                try:
-                    await app.bot.delete_message(data["chat"], msg_id)
-                except:
-                    pass
-                active_posts.pop(msg_id)
-        await asyncio.sleep(300)
+        if action == "reject":
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except:
+                pass
+            pending_posts.pop(post_id)
 
 # ---------------- INIT ----------------
 async def post_init(app):
-    asyncio.create_task(expire_posts_loop(app))
+    asyncio.create_task(promotion_loop(app))
 
 # ---------------- MAIN ----------------
 def main():
     request = HTTPXRequest(connect_timeout=30, read_timeout=30)
     app = ApplicationBuilder().token(TOKEN).request(request).post_init(post_init).build()
-
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, handle_message))
+    app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO, handle_message))
     app.add_handler(CallbackQueryHandler(button))
-
     print("🤖 Marketplace Bot Running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
