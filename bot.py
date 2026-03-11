@@ -203,7 +203,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user_id = query.from_user.id
 
-    # ANSWER IMMEDIATELY TO PREVENT QUERY TOO OLD
     try:
         await query.answer()
     except:
@@ -257,7 +256,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(channel, caption, reply_markup=button_markup)
                 await context.bot.send_message(MAIN_GROUP, caption, reply_markup=button_markup)
 
-        # Remove buttons after approve/reject
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except:
